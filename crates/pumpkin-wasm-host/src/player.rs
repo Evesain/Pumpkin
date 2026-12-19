@@ -3,6 +3,7 @@ use crate::LockIgnorePoison;
 use crate::RequireServer;
 
 use crate::forms::FormsHostStateExt;
+use pumpkin_plugin_runtime::block_on_with_region;
 use pumpkin_protocol::bedrock::client::PackIdVersion;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -3695,13 +3696,16 @@ impl pumpkin::plugin::player::HostPlayerWithStore<PluginHostState> for HasSelf<P
         drop(level_info);
 
         run_blocking(accessor, move || {
-            runtime.block_on(player.teleport_world_with_cause(
-                world,
-                position,
-                Some(yaw),
-                Some(pitch),
-                pumpkin_core::plugin::player::player_teleport::TeleportCause::Plugin,
-            ));
+            block_on_with_region(
+                &runtime,
+                player.teleport_world_with_cause(
+                    world,
+                    position,
+                    Some(yaw),
+                    Some(pitch),
+                    pumpkin_core::plugin::player::player_teleport::TeleportCause::Plugin,
+                ),
+            );
         })
         .await
     }
@@ -3713,7 +3717,10 @@ impl pumpkin::plugin::player::HostPlayerWithStore<PluginHostState> for HasSelf<P
         let player = accessor.get_res(&player)?;
         let runtime = tokio::runtime::Handle::current();
 
-        run_blocking(accessor, move || runtime.block_on(player.respawn())).await
+        run_blocking(accessor, move || {
+            block_on_with_region(&runtime, player.respawn());
+        })
+        .await
     }
 
     async fn open_gui(

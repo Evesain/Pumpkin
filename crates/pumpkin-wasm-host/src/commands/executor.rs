@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use pumpkin_plugin_runtime::block_on_with_region;
 use pumpkin_util::text::{
     TextComponent,
     color::{Color, NamedColor},
@@ -58,7 +59,7 @@ impl CommandExecutor for WasmCommandExecutor {
         let plugin = Arc::clone(&self.plugin);
 
         tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
+            block_on_with_region(&self.server.runtime, async {
                 self.plugin
                     .store
                     .call_guest(move |mut guest| {
@@ -140,7 +141,7 @@ impl SuggestionProvider for WasmCommandSuggestionProvider {
 
         // The console asks for suggestions from its own thread, outside Tokio
         tokio::task::block_in_place(|| {
-            self.server.runtime.block_on(async {
+            block_on_with_region(&self.server.runtime, async {
                 match self
                     .plugin
                     .store

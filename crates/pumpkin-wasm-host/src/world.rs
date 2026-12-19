@@ -5,6 +5,7 @@ use crate::RequireServer;
 use pumpkin_data::block_properties::NoteblockInstrument as InternalNoteblockInstrument;
 use pumpkin_data::block_state::PistonBehavior;
 use pumpkin_data::{BlockDirection as InternalBlockDirection, BlockId, BlockStateId};
+use pumpkin_plugin_runtime::block_on_with_region;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_world::chunk::ChunkHeightmapType;
 use pumpkin_world::chunk::io::Dirtiable;
@@ -3266,10 +3267,10 @@ impl WasmChunkGenerator {
         // Tokio runtime probably won't be available since chunk gen happens on rayon
         if tokio::runtime::Handle::try_current().is_ok() {
             tokio::task::block_in_place(|| {
-                self.server.runtime.block_on(run);
+                block_on_with_region(&self.server.runtime, run);
             });
         } else {
-            self.server.runtime.block_on(run);
+            block_on_with_region(&self.server.runtime, run);
         }
     }
 }

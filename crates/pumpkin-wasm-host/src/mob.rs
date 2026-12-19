@@ -5,6 +5,7 @@ use crate::pumpkin::plugin::world::HostMobWithStore;
 use std::sync::Arc;
 use wasmtime::component::{Accessor, HasSelf, Resource};
 
+use pumpkin_plugin_runtime::block_on_with_region;
 use pumpkin_util::math::vector3::Vector3;
 
 use crate::{plugin::WasmPlugin, state::PluginHostState};
@@ -287,9 +288,9 @@ impl CustomWasmGoal {
         };
 
         if tokio::runtime::Handle::try_current().is_ok() {
-            tokio::task::block_in_place(|| server.runtime.block_on(run));
+            tokio::task::block_in_place(|| block_on_with_region(&server.runtime, run));
         } else {
-            server.runtime.block_on(run);
+            block_on_with_region(&server.runtime, run);
         }
     }
 }
