@@ -109,6 +109,13 @@ impl ChunkListener {
         }
     }
 
+    pub(crate) fn discard_cancelled_requests(&self) {
+        self.single
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(_, sender)| !sender.is_closed());
+    }
+
     pub(super) fn has_pending_requests(&self) -> bool {
         !self
             .single

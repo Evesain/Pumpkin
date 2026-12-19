@@ -1,4 +1,5 @@
 use crate::chunk_system::{ChunkListener, ChunkLoading, GenerationSchedule, LevelChannel};
+use crate::coordination::{GeneratorSnapshot, WorldCoordinator};
 use crate::generation::generator::WorldGenerator;
 use crate::lighting::DynamicLightEngine;
 use crate::world_info::{Generator, data_files::read_world_gen_settings};
@@ -143,7 +144,7 @@ pub struct Level {
     pub chunk_saver: Arc<ChunkSaver>,
     entity_saver: Arc<EntitySaver>,
 
-    pub world_gen: ArcSwap<WorldGenerator>,
+    pub(crate) coordinator: WorldCoordinator,
 
     /// Handles runtime lighting updates
     pub light_engine: DynamicLightEngine,
@@ -498,7 +499,7 @@ impl Level {
             biome_zoom_seed: crate::biome::hash_seed(seed.0),
             world_portal: ArcSwap::new(Arc::new(None)),
             chunk_save_hook: ArcSwap::new(Arc::new(None)),
-            world_gen: ArcSwap::new(world_gen),
+            coordinator: WorldCoordinator::new(world_gen),
             level_folder,
             lighting_config: level_config.lighting,
             light_engine: DynamicLightEngine::new(),
@@ -557,13 +558,79 @@ impl Level {
             .and_then(Weak::upgrade)
     }
 
-    pub fn set_world_gen(&self, generator: Arc<WorldGenerator>) {
-        self.world_gen.store(generator);
+    /// Replaces the generator and waits for the world scheduler to apply the change.
+    ///
+    /// Both the world runtime and any calling Tokio runtime must be multithreaded.
+    /// Asynchronous callers should use [`Self::update_world_gen`] instead.
+    pub fn set_world_gen(&self, generator: Arc<WorldGenerator>) -> Result<(), String> {
+        let runtime = self.world_runtime()?;
+        let update = self.update_world_gen(None, move |_| Ok((generator, ())));
+        match tokio::runtime::Handle::try_current() {
+            Ok(current)
+                if current.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread =>
+            {
+                Err("synchronous generator changes require a multithreaded runtime".to_string())
+            }
+            Ok(_) => tokio::task::block_in_place(|| runtime.block_on(update)),
+            Err(_) => runtime.block_on(update),
+        }
+    }
+
+    fn world_runtime(&self) -> Result<tokio::runtime::Handle, String> {
+        let runtime = self
+            .rt_handle
+            .get()
+            .cloned()
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
+            .ok_or_else(|| "world coordination requires an active runtime".to_string())?;
+        // A foreign Handle::block_on cannot drive a current-thread runtime.
+        if runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread {
+            return Err("generator changes require a multithreaded world runtime".to_string());
+        }
+        Ok(runtime)
+    }
+
+    /// Applies a short change on the world's multithreaded runtime.
+    ///
+    /// Supply the revision from [`Self::world_gen_snapshot`] if the change
+    /// depends on that configuration. The update fails if another generator
+    /// has replaced it. Build the new generator before calling this method
+    /// so other world updates can proceed while it is being built.
+    pub async fn update_world_gen<T: Send + 'static>(
+        &self,
+        expected_revision: Option<u64>,
+        update: impl FnOnce(&Arc<WorldGenerator>) -> Result<(Arc<WorldGenerator>, T), String>
+        + Send
+        + 'static,
+    ) -> Result<T, String> {
+        self.coordinator
+            .update(&self.world_runtime()?, expected_revision, update)
+            .await
+    }
+
+    /// Removes a plugin's overlays during unload, including after the scheduler stops.
+    pub fn remove_worldgen_overlays(&self, owner: &str) -> Result<(), String> {
+        self.coordinator.remove_overlays(owner)
+    }
+
+    /// Changes shared world settings while excluding generator updates and unloading.
+    /// The operation must not call plugins, wait for work, or call this method recursively.
+    pub fn coordinate_world_sync<T>(&self, operation: impl FnOnce() -> T) -> Result<T, String> {
+        self.coordinator.coordinate(operation)
     }
 
     #[must_use]
     pub fn world_gen(&self) -> Arc<WorldGenerator> {
-        self.world_gen.load_full()
+        self.coordinator.snapshot().generator.clone()
+    }
+
+    /// Returns the current generator and revision together.
+    ///
+    /// Hold on to the snapshot across generation stages. A later call can
+    /// return a different generator if a plugin has replaced it.
+    #[must_use]
+    pub fn world_gen_snapshot(&self) -> Arc<GeneratorSnapshot> {
+        self.coordinator.snapshot()
     }
 
     pub fn spawn_entity_generation(self: &Arc<Self>, pos: Vector2<i32>) {
@@ -588,8 +655,10 @@ impl Level {
         }
     }
 
-    /// Spawns a task associated with this world. All tasks spawned with this method are awaited
-    /// when the client. This means tasks should complete in a reasonable (no looping) amount of time.
+    /// Starts a task that the level waits for during shutdown.
+    ///
+    /// Long-running tasks should watch [`Self::cancel_token`] so the level can
+    /// finish unloading. Returns `None` if no runtime is available.
     pub fn spawn_task<F>(&self, task: F) -> Option<JoinHandle<F::Output>>
     where
         F: Future + Send + 'static,
@@ -605,6 +674,10 @@ impl Level {
         }
     }
 
+    /// Stops regional work and generator updates, then drains level tasks and flushes saves.
+    ///
+    /// Release any regions held by the caller first. Shutdown waits for their
+    /// running operations to finish before it stops the chunk system.
     pub async fn shutdown(&self) {
         if let Err(err) = self.try_shutdown().await {
             error!(
@@ -623,6 +696,7 @@ impl Level {
         self.regions.close_and_wait().await?;
         let world_id = self.level_folder.root_folder.display();
         info!("Saving level ({})...", world_id);
+        self.coordinator.stop();
         self.cancel_token.cancel();
         self.shut_down_chunk_system.store(true, Ordering::Relaxed);
         self.level_channel.notify();
@@ -1133,6 +1207,22 @@ impl Level {
         self.try_get_or_fetch_chunk(pos, &f)
             .await
             .unwrap_or_else(|| f(&ChunkData::empty_sync(pos.x, pos.y)))
+    }
+
+    /// Fetches a chunk while the calling plugin holds guest admission. If
+    /// generation needs a guest callback, fail the wait so the callback can run.
+    pub async fn try_get_plugin_chunk(self: &Arc<Self>, pos: Vector2<i32>) -> Option<SyncChunk> {
+        if let Some(chunk) = self.read_chunk_sync(&pos, Arc::clone) {
+            return Some(chunk);
+        }
+        tokio::select! {
+            biased;
+            () = self.coordinator.wait_for_callback() => {
+                self.chunk_listener.discard_cancelled_requests();
+                None
+            },
+            chunk = self.try_get_or_fetch_chunk(pos, Arc::clone) => chunk,
+        }
     }
 
     /// Returns None if a saved chunk cannot load, for example when its biome is unavailable.
@@ -1772,7 +1862,7 @@ impl Level {
     ) -> Option<R> {
         let chunk_pos = position.chunk_position();
         let chunk = self.loaded_chunks.get(&chunk_pos)?.value().clone();
-        let world_gen = self.world_gen.load();
+        let world_gen = self.world_gen();
         if let Some(cached) = chunk.structure_spawn_bounds.load().as_ref()
             && cached
                 .source
