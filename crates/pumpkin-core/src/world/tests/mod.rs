@@ -1672,7 +1672,11 @@ async fn wait_for_entities(
     chunk: Vector2<i32>,
 ) -> Result<(), tokio::time::error::Elapsed> {
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while !world.level.live_entity_chunk_positions().contains(&chunk) {
+        while !world
+            .level
+            .get_entity_chunk_sync(&chunk)
+            .is_some_and(|c| c.live.load(std::sync::atomic::Ordering::Acquire))
+        {
             tokio::task::yield_now().await;
         }
     })
@@ -1917,11 +1921,7 @@ async fn chunks_stay_loaded_while_scheduled_ticks_run() -> Result<(), Box<dyn st
         .insert_loaded_chunk(chunk, ChunkData::empty_sync(chunk.x, chunk.y));
     *world.active_chunks.write().map_err(|_| "active chunks")? =
         Arc::new(std::iter::once(chunk).collect());
-    world
-        .level
-        .load_entity_chunk(chunk)
-        .await
-        .ok_or("entity chunk")?;
+    world.level.load_entity_chunk(chunk).await?;
     world.set_block_state(&pos, Block::OBSERVER.default_state.id, BlockFlags::empty());
     let held = Arc::new(Mutex::new(Vec::new()));
     server.plugin_manager.register_blocking(
@@ -2183,6 +2183,12 @@ async fn recovered_natural_heart_ticks_without_a_block_entity_lookup()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(chunk_pos);
+    // A retry queued by an in-progress save must not mask this chunk's
+    // first active terrain migration.
+    let entities = world.level.get_entity_chunk(chunk_pos).await;
+    let saving = entities.activation_lock.lock().await;
+    world.activate_generated_entities(chunk_pos);
+    drop(saving);
     world.update_active_chunks();
     let heart = world
         .block_entities
@@ -2496,6 +2502,376 @@ async fn unwatched_worldgen_entity_survives_unload() -> Result<(), Box<dyn std::
 }
 
 #[tokio::test]
+async fn moved_spawn_survives_either_chunk_unloading_first()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::entity::{
+        Entity, EntityBase, ai::test_support::world as test_world, passive::cow::CowEntity,
+    };
+    use pumpkin_data::entity::EntityType;
+    use pumpkin_util::math::vector3::Vector3;
+
+    for destination_first in [false, true] {
+        let folder = tempfile::tempdir()?;
+        let world = test_world(&folder);
+        let cow: std::sync::Arc<dyn EntityBase> = CowEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(0.5, 64.0, 0.5),
+            &EntityType::COW,
+        ));
+        let source = cow.get_entity().chunk_pos.load();
+        let uuid = cow.get_entity().entity_uuid;
+        let chunk = world.level.get_entity_chunk(source).await;
+        world.activate_entity_chunk(&chunk);
+        world.spawn_entity_non_save(cow.clone());
+        world.record_generated_entities(&chunk, 1, std::slice::from_ref(&cow));
+        // The destination is in another region file. Flushing the source
+        // alone must leave a recoverable record even before shutdown.
+        cow.get_entity().set_pos(Vector3::new(528.5, 64.0, 0.5));
+        let destination = cow.get_entity().chunk_pos.load();
+        if destination_first {
+            world.remove_entities_in_chunks([destination]).await;
+            assert!(world.entities.load().is_empty());
+        } else {
+            world.remove_entities_in_chunks([source]).await;
+            assert!(chunk.data.lock().unwrap().is_empty());
+        }
+
+        // Reopen before shutdown or a second unload can repair a stale origin.
+        for order in [[source, destination], [destination, source]] {
+            let reopened = test_world(&folder);
+            for pos in order {
+                let saved = reopened.level.load_entity_chunk(pos).await?;
+                let loaded = reopened.activate_entity_chunk(&saved).unwrap_or_default();
+                assert_eq!(loaded.len(), usize::from(pos == destination));
+            }
+            let entities = reopened.entities.load_full();
+            assert!(
+                matches!(&entities[..], [entity] if entity.get_entity().entity_uuid == uuid
+                && entity.get_entity().chunk_pos.load() == destination)
+            );
+            reopened.level.shutdown().await;
+        }
+        world.level.shutdown().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn dormant_arrival_does_not_respawn_after_removal_or_a_second_move()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::entity::{
+        Entity, EntityBase, ai::test_support::world as test_world, passive::cow::CowEntity,
+    };
+    use pumpkin_data::entity::EntityType;
+    use pumpkin_util::math::vector3::Vector3;
+
+    for remove in [false, true] {
+        let folder = tempfile::tempdir()?;
+        let world = test_world(&folder);
+        let cow: Arc<dyn EntityBase> = CowEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(0.5, 64.0, 0.5),
+            &EntityType::COW,
+        ));
+        let uuid = cow.get_entity().entity_uuid;
+        let source = cow.get_entity().chunk_pos.load();
+        let chunk = world.level.load_entity_chunk(source).await?;
+        world.activate_entity_chunk(&chunk);
+        world.spawn_entity_non_save(cow.clone());
+        world.record_generated_entities(&chunk, 1, std::slice::from_ref(&cow));
+        cow.get_entity().set_pos(Vector3::new(528.5, 64.0, 0.5));
+        let dormant = cow.get_entity().chunk_pos.load();
+        world.remove_entities_in_chunks([source]).await;
+
+        if remove {
+            world.remove_entity(cow.as_ref());
+        } else {
+            cow.get_entity().set_pos(Vector3::new(1056.5, 64.0, 0.5));
+        }
+        let last = cow.get_entity().chunk_pos.load();
+        world.snapshot_entities(true, &[]).await?;
+        world.level.shutdown().await;
+
+        let reopened = test_world(&folder);
+        for pos in [dormant, source, last] {
+            let saved = reopened.level.load_entity_chunk(pos).await?;
+            reopened.activate_entity_chunk(&saved);
+        }
+        let entities = reopened.entities.load_full();
+        assert_eq!(entities.len(), usize::from(!remove));
+        if let Some(entity) = entities.first() {
+            assert_eq!(entity.get_entity().entity_uuid, uuid);
+            assert_eq!(entity.get_entity().chunk_pos.load(), last);
+        }
+        reopened.level.shutdown().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn generated_passenger_cannot_return_from_a_dormant_vehicle()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::entity::{
+        Entity, EntityBase, ai::test_support::world as test_world, passive::cow::CowEntity,
+    };
+    use pumpkin_data::entity::EntityType;
+    use pumpkin_util::math::vector3::Vector3;
+
+    let folder = tempfile::tempdir()?;
+    let world = test_world(&folder);
+    let cow = |x| -> Arc<dyn EntityBase> {
+        CowEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(x, 64.0, 0.5),
+            &EntityType::COW,
+        ))
+    };
+    let rider = cow(0.5);
+    let vehicle = cow(528.5);
+    let source = rider.get_entity().chunk_pos.load();
+    let dormant = vehicle.get_entity().chunk_pos.load();
+    let chunk = world.level.load_entity_chunk(source).await?;
+    world.activate_entity_chunk(&chunk);
+    world.spawn_entity_non_save(rider.clone());
+    world.spawn_entity_non_save(vehicle.clone());
+    world.record_generated_entities(&chunk, 1, std::slice::from_ref(&rider));
+    rider.get_entity().set_pos(vehicle.get_entity().pos.load());
+    vehicle
+        .get_entity()
+        .add_passenger_silently(vehicle.clone(), rider.clone());
+    world.remove_entities_in_chunks([source]).await;
+    let arrival = world.level.load_entity_chunk(dormant).await?;
+    assert!(
+        arrival.data.lock().unwrap()[0]
+            .get_list("Passengers")
+            .is_some()
+    );
+
+    vehicle
+        .get_entity()
+        .remove_passenger_sync(rider.get_entity().entity_id);
+    rider.get_entity().set_pos(Vector3::new(1056.5, 64.0, 0.5));
+    let last = rider.get_entity().chunk_pos.load();
+    world.remove_entities_in_chunks([last]).await;
+    let reopened = test_world(&folder);
+    for (pos, expected) in [(dormant, vehicle), (last, rider)] {
+        let saved = reopened.level.load_entity_chunk(pos).await?;
+        let loaded = reopened.activate_entity_chunk(&saved).unwrap_or_default();
+        assert!(
+            matches!(&loaded[..], [entity] if entity.get_entity().entity_uuid == expected.get_entity().entity_uuid)
+        );
+    }
+    reopened.level.shutdown().await;
+    world.level.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unsupported_entity_chunk_preserves_source_and_allows_unrelated_saves()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::entity::{
+        Entity, EntityBase, ai::test_support::world as test_world, passive::cow::CowEntity,
+    };
+    use pumpkin_data::entity::EntityType;
+    use pumpkin_util::math::vector3::Vector3;
+    use pumpkin_world::chunk::{format::pump::PumpFile, io::RegionFile};
+
+    let folder = tempfile::tempdir()?;
+    let world = test_world(&folder);
+    let region = Vector2::new(1, 0);
+    let path = world
+        .level
+        .level_folder
+        .entities_folder
+        .join(PumpFile::file_name(region));
+    let mut unsupported = NbtCompound::new();
+    unsupported.put_int("DataVersion", i32::MAX);
+    let mut file = PumpFile::open(&path, region)?;
+    file.stage_chunk(
+        0,
+        PumpFile::encode_chunk(pumpkin_nbt::Nbt::from(unsupported).write(), &())?,
+    );
+    file.flush(true)?;
+    drop(file);
+    let original = std::fs::read(&path)?;
+    let cow = |x| -> Arc<dyn EntityBase> {
+        CowEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(x, 64.0, 0.5),
+            &EntityType::COW,
+        ))
+    };
+    let moved = cow(0.5);
+    let safe = cow(16.5);
+    let source = moved.get_entity().chunk_pos.load();
+    let other = safe.get_entity().chunk_pos.load();
+    let chunk = world.level.load_entity_chunk(source).await?;
+    world.activate_entity_chunk(&chunk);
+    world.spawn_entity_non_save(moved.clone());
+    world.record_generated_entities(&chunk, 1, std::slice::from_ref(&moved));
+    moved.get_entity().set_pos(Vector3::new(512.5, 64.0, 0.5));
+    world.spawn_entity_non_save(safe.clone());
+    assert!(world.save_for_shutdown().await.is_err());
+    world.close_storage().await?;
+    assert_eq!(std::fs::read(&path)?, original);
+
+    let reopened = test_world(&folder);
+    for (pos, expected) in [(source, moved), (other, safe)] {
+        let saved = reopened.level.load_entity_chunk(pos).await?;
+        let loaded = reopened.activate_entity_chunk(&saved).unwrap_or_default();
+        assert!(
+            matches!(&loaded[..], [entity] if entity.get_entity().entity_uuid == expected.get_entity().entity_uuid)
+        );
+    }
+    reopened.level.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slow_terrain_does_not_hold_up_ready_entity_chunks()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::entity::ai::test_support;
+    use pumpkin_data::dimension::Dimension;
+    use pumpkin_world::{chunk::ChunkData, cylindrical_chunk_iterator::Cylindrical};
+    use std::{num::NonZeroU8, time::Duration};
+
+    let folder = tempfile::tempdir()?;
+    let server = test_support::server(&folder).await?;
+    let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+    let (player, _peer) = test_support::java_sound_recipient(&server, &world, "WaitingForLand")?;
+    let delayed = Vector2::new(4096, 0);
+    let ready = Vector2::new(4097, 0);
+    player
+        .watched_section
+        .store(Cylindrical::new(delayed, NonZeroU8::new(3).unwrap()));
+    world.level.mark_chunks_as_newly_watched(&[delayed, ready]);
+    let first = world.level.get_entity_chunk(delayed).await;
+    let second = world.level.get_entity_chunk(ready).await;
+    world
+        .level
+        .loaded_chunks
+        .insert(ready, ChunkData::empty_sync(ready.x, ready.y));
+    world.spawn_world_entity_chunks(player.clone(), vec![delayed, ready]);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while second.live_revision().is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    assert!(first.live_revision().is_none());
+    assert!(world.level.mark_chunk_as_not_watched(delayed));
+    assert!(!world.level.is_chunk_retained(&delayed));
+    world
+        .level
+        .loaded_chunks
+        .insert(delayed, ChunkData::empty_sync(delayed.x, delayed.y));
+    world.activate_generated_entities(delayed);
+    assert!(first.live_revision().is_none());
+    assert!(!world.waiting_for_terrain.contains_key(&delayed));
+
+    // Another viewer retains this chunk after the original player moves away.
+    world.level.mark_chunks_as_newly_watched(&[delayed]);
+    player.watched_section.store(Cylindrical::new(
+        Vector2::new(0, 0),
+        NonZeroU8::new(3).unwrap(),
+    ));
+    world.activate_watched_chunk(&player, &first, delayed).await;
+    assert!(first.live_revision().is_none());
+    world.level.mark_chunk_as_not_watched(delayed);
+    world.level.mark_chunk_as_not_watched(ready);
+    player.client.java().ok_or("missing Java client")?.close();
+    server.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unload_defers_if_another_spawn_moved_during_the_transfer()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::entity::{
+        Entity, EntityBase, ai::test_support::world as test_world, passive::cow::CowEntity,
+    };
+    use pumpkin_data::entity::EntityType;
+    use pumpkin_util::math::vector3::Vector3;
+
+    let folder = tempfile::tempdir()?;
+    let world = test_world(&folder);
+    let source = Vector2::new(0, 0);
+    let chunk = world.level.load_entity_chunk(source).await?;
+    world.activate_entity_chunk(&chunk);
+    let cows: [Arc<dyn EntityBase>; 2] = [0.5, 1.5].map(|x| {
+        let cow: Arc<dyn EntityBase> = CowEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(x, 64.0, 0.5),
+            &EntityType::COW,
+        ));
+        world.spawn_entity_non_save(cow.clone());
+        cow
+    });
+    world.record_generated_entities(&chunk, 1, &cows);
+    cows[0].get_entity().set_pos(Vector3::new(528.5, 64.0, 0.5));
+    let mut unload = std::pin::pin!(world.remove_entities_in_chunks([source]));
+    assert!(futures::poll!(&mut unload).is_pending());
+    cows[1]
+        .get_entity()
+        .set_pos(Vector3::new(1056.5, 64.0, 0.5));
+    unload.await;
+    assert!(chunk.live_revision().is_some());
+    world.remove_entities_in_chunks([source]).await;
+    assert!(chunk.live_revision().is_none());
+    let reopened = test_world(&folder);
+    for cow in &cows {
+        let saved = reopened
+            .level
+            .load_entity_chunk(cow.get_entity().chunk_pos.load())
+            .await?;
+        let loaded = reopened.activate_entity_chunk(&saved).unwrap_or_default();
+        assert!(
+            matches!(&loaded[..], [entity] if entity.get_entity().entity_uuid == cow.get_entity().entity_uuid)
+        );
+    }
+    reopened.level.shutdown().await;
+    world.level.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn entity_saves_do_not_replace_records_during_activation()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::entity::{
+        Entity, EntityBase, ai::test_support::world as test_world, passive::cow::CowEntity,
+    };
+    use pumpkin_data::entity::EntityType;
+    use pumpkin_util::math::vector3::Vector3;
+
+    let folder = tempfile::tempdir()?;
+    let world = test_world(&folder);
+    let cow = CowEntity::new(Entity::new(
+        world.clone(),
+        Vector3::new(0.5, 64.0, 0.5),
+        &EntityType::COW,
+    ));
+    let pos = cow.get_entity().chunk_pos.load();
+    let chunk = world.level.get_entity_chunk(pos).await;
+    world.activate_entity_chunk(&chunk);
+    world.spawn_entity_non_save(cow);
+
+    let registration = chunk.activation_lock.lock().await;
+    assert!(world.snapshot_entities(true, &[]).await.is_err());
+    world.remove_entities_in_chunks([pos]).await;
+    assert_eq!(world.entities.load().len(), 1);
+    assert!(chunk.data.lock().unwrap().is_empty());
+    drop(registration);
+
+    world.snapshot_entities(true, &[]).await?;
+    assert_eq!(chunk.data.lock().unwrap().len(), 1);
+    world.remove_entities_in_chunks([pos]).await;
+    assert!(world.entities.load().is_empty());
+    assert_eq!(chunk.data.lock().unwrap().len(), 1);
+    world.level.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn watching_during_entity_unload_restores_mobs_once() -> Result<(), Box<dyn std::error::Error>>
 {
     use crate::entity::{
@@ -2544,6 +2920,25 @@ async fn watching_during_entity_unload_restores_mobs_once() -> Result<(), Box<dy
     assert!(world.activate_entity_chunk(&chunk).is_none());
     world.level.shutdown().await;
     Ok(())
+}
+
+#[tokio::test]
+async fn entity_chunk_activation_cannot_publish_an_uncached_placeholder() {
+    use crate::entity::ai::test_support::world as test_world;
+    use pumpkin_util::math::vector2::Vector2;
+    use std::sync::Arc;
+
+    let folder = tempfile::tempdir().unwrap();
+    let world = test_world(&folder);
+    let pos = Vector2::new(0, 0);
+    let placeholder = Arc::new(pumpkin_world::chunk::ChunkEntityData::default());
+    assert!(world.activate_entity_chunk(&placeholder).is_none());
+    assert!(world.level.get_entity_chunk_sync(&pos).is_none());
+
+    let valid = world.level.get_entity_chunk(pos).await;
+    assert!(world.activate_entity_chunk(&placeholder).is_none());
+    assert!(world.activate_entity_chunk(&valid).is_some());
+    world.level.shutdown().await;
 }
 
 #[tokio::test]

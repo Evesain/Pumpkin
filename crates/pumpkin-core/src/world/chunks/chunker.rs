@@ -159,12 +159,11 @@ pub fn update_position(player: &Arc<Player>) {
     if !loading_chunks.is_empty() || !unloading_chunks.is_empty() {
         let level = world.level.clone();
         let world_clone = world.clone();
-        let loading_chunks_clone = loading_chunks.clone();
+        level.mark_chunks_as_newly_watched(&loading_chunks);
         let unloading_chunks_clone = unloading_chunks;
 
         if let Some(server) = world.server.upgrade() {
             server.spawn_task(async move {
-                level.mark_chunks_as_newly_watched(&loading_chunks_clone);
                 let mut chunks_to_clean = level.mark_chunks_as_not_watched(&unloading_chunks_clone);
                 world_clone.retain_active_raid_entity_chunks(&mut chunks_to_clean);
 
