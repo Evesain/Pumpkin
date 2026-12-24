@@ -1300,3 +1300,44 @@ async fn topological_sort_skips_only_the_broken_plugin() {
         )]
     );
 }
+
+struct PriorityHandler(EventPriority, &'static str);
+
+impl DynEventHandler for PriorityHandler {
+    fn handle_dyn<'a>(&'a self, _: &'a Arc<Server>, _: QueuedEvent) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn is_blocking(&self) -> bool {
+        true
+    }
+
+    fn get_priority(&self) -> &EventPriority {
+        &self.0
+    }
+
+    fn source(&self) -> Option<&str> {
+        Some(self.1)
+    }
+}
+
+#[test]
+fn handlers_are_dispatched_by_priority_then_registration() {
+    let manager = PluginManager::new(Vec::new());
+    for (priority, name) in [
+        (EventPriority::Normal, "first normal"),
+        (EventPriority::Lowest, "lowest"),
+        (EventPriority::Highest, "highest"),
+        (EventPriority::Normal, "second normal"),
+    ] {
+        let handler: Arc<dyn DynEventHandler> = Arc::new(PriorityHandler(priority, name));
+        manager.register_dyn("priority_test", &handler);
+    }
+
+    let handlers = manager.handlers.load();
+    let order: Vec<_> = handlers["priority_test"]
+        .iter()
+        .filter_map(|handler| handler.source())
+        .collect();
+    assert_eq!(order, ["highest", "first normal", "second normal", "lowest"]);
+}
