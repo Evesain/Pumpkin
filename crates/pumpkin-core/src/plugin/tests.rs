@@ -1339,5 +1339,8 @@ fn handlers_are_dispatched_by_priority_then_registration() {
         .iter()
         .filter_map(|handler| handler.source())
         .collect();
-    assert_eq!(order, ["highest", "first normal", "second normal", "lowest"]);
+    assert_eq!(
+        order,
+        ["highest", "first normal", "second normal", "lowest"]
+    );
 }
