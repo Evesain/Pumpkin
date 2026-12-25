@@ -39,3 +39,12 @@ pub async fn start_legacy_store(
 ) -> wasmtime::Result<LegacyStore> {
     StoreExecutor::start(store, policy, spawner).await
 }
+
+/// A native plugin's Store runs no Wasm, so its host imports may borrow the data directly.
+pub async fn start_native_store(
+    store: Store<PluginHostState>,
+    policy: LegacySyncReentry,
+    spawner: Arc<dyn RuntimeSpawner>,
+) -> wasmtime::Result<LegacyStore> {
+    StoreExecutor::start_with_direct_access(store, policy, spawner).await
+}

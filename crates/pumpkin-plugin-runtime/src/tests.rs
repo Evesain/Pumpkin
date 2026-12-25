@@ -1955,3 +1955,224 @@ fn driver_failure(state: DriverState) -> Option<Arc<DriverError>> {
         _ => None,
     }
 }
+
+struct BorrowedData {
+    value: u64,
+    dropped: Arc<AtomicBool>,
+}
+
+impl Drop for BorrowedData {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::Release);
+    }
+}
+
+async fn direct_store(
+    spawner: Arc<dyn RuntimeSpawner>,
+) -> (Arc<LegacyStore<BorrowedData>>, Arc<AtomicBool>) {
+    let dropped = Arc::new(AtomicBool::new(false));
+    let data = BorrowedData {
+        value: 0,
+        dropped: Arc::clone(&dropped),
+    };
+    let store = Store::new(&test_engine(), data);
+    let executor = LegacyStore::start_with_direct_access(store, LegacySyncReentry::new(), spawner)
+        .await
+        .expect("start test Store driver");
+    (Arc::new(executor), dropped)
+}
+
+fn current_spawner() -> Arc<dyn RuntimeSpawner> {
+    Arc::new(TestSpawner {
+        runtime: tokio::runtime::Handle::current(),
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn borrowed_and_driver_operations_exclude_each_other() {
+    const THREADS: u64 = 4;
+    const ROUNDS: u64 = 500;
+
+    // A read and a later write lose updates if anything else gets in between.
+    fn increment(data: &mut BorrowedData) {
+        let value = data.value;
+        std::thread::yield_now();
+        data.value = value + 1;
+    }
+
+    let (executor, _) = direct_store(current_spawner()).await;
+    let borrowers: Vec<_> = (0..THREADS)
+        .map(|_| {
+            let handle = executor.handle();
+            std::thread::spawn(move || {
+                let caller = std::thread::current().id();
+                for _ in 0..ROUNDS {
+                    let ran_on = handle
+                        .try_with_data(|data| {
+                            increment(data);
+                            std::thread::current().id()
+                        })
+                        .expect("borrow")
+                        .expect("a running driver allows borrowing");
+                    assert_eq!(ran_on, caller);
+                    handle
+                        .run_with_accessor_blocking(|accessor| {
+                            Box::pin(async move {
+                                accessor.with(|mut access| increment(access.data_mut()));
+                                Ok(())
+                            })
+                        })
+                        .expect("driver operation");
+                }
+            })
+        })
+        .collect();
+    for _ in 0..ROUNDS {
+        executor.call(increment).await.expect("store call");
+    }
+    tokio::task::spawn_blocking(move || {
+        for borrower in borrowers {
+            borrower.join().expect("borrower thread");
+        }
+    })
+    .await
+    .expect("join borrowers");
+
+    let value = executor.call(|data| data.value).await.expect("store call");
+    assert_eq!(value, THREADS * ROUNDS * 2 + ROUNDS);
+    executor
+        .shutdown(|_| Box::pin(async { Ok(()) }))
+        .await
+        .expect("shutdown store");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_thread_holding_the_store_is_not_lent_it_again() {
+    let (executor, _) = direct_store(current_spawner()).await;
+    let handle = executor.handle();
+    let nested = tokio::task::spawn_blocking(move || {
+        let inner = handle.clone();
+        let inside_borrow = handle
+            .try_with_data(move |_| inner.try_with_data(|_| ()).expect("borrow").is_none())
+            .expect("borrow")
+            .expect("borrowed");
+        let inner = handle.clone();
+        let inside_driver = handle
+            .run_with_accessor_blocking(move |_| {
+                Box::pin(async move { Ok(inner.try_with_data(|_| ())?.is_none()) })
+            })
+            .expect("driver operation");
+        (inside_borrow, inside_driver)
+    })
+    .await
+    .expect("borrower thread");
+    assert_eq!(nested, (true, true));
+    executor
+        .shutdown(|_| Box::pin(async { Ok(()) }))
+        .await
+        .expect("shutdown store");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_running_direct_store_lends_its_data() {
+    let store = TestStore::new(test_store()).await;
+    assert!(store.try_with_data(|_| ()).expect("borrow").is_none());
+    store
+        .shutdown(|_| Box::pin(async { Ok(()) }))
+        .await
+        .expect("shutdown store");
+
+    let (executor, dropped) = direct_store(current_spawner()).await;
+    executor
+        .shutdown(|_| Box::pin(async { Ok(()) }))
+        .await
+        .expect("shutdown store");
+    assert!(dropped.load(Ordering::Acquire));
+    assert!(executor.try_with_data(|_| ()).expect("borrow").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn aborted_driver_keeps_borrowed_data_alive() {
+    let driver_abort = Arc::new(Mutex::new(None));
+    let spawner = Arc::new(AbortRecordingSpawner {
+        runtime: tokio::runtime::Handle::current(),
+        driver_abort: Arc::clone(&driver_abort),
+    });
+    let (executor, dropped) = direct_store(spawner).await;
+    let (borrowed_tx, borrowed_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let handle = executor.handle();
+    let seen = Arc::clone(&dropped);
+    let borrower = std::thread::spawn(move || {
+        handle
+            .try_with_data(|data| {
+                borrowed_tx.send(()).expect("signal borrow");
+                release_rx.recv().expect("release");
+                data.value = 7;
+                seen.load(Ordering::Acquire)
+            })
+            .expect("borrow")
+            .expect("borrowed")
+    });
+    borrowed_rx.recv().expect("borrowed");
+    driver_abort
+        .lock()
+        .expect("driver abort lock")
+        .take()
+        .expect("driver task")
+        .abort();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    release_tx.send(()).expect("release borrower");
+    assert!(
+        !borrower.join().expect("borrower thread"),
+        "the Store was dropped while borrowed"
+    );
+    let mut join = executor.driver_join();
+    assert!(join.wait().await.is_err());
+    timeout(Duration::from_secs(5), async {
+        while !dropped.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the Store is dropped once released");
+    assert!(executor.try_with_data(|_| ()).expect("borrow").is_none());
+}
+
+/// Host work run on the calling thread is part of the caller's chain, so a callback it causes
+/// joins that chain instead of waiting for the root the caller is inside.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn callback_from_work_on_the_calling_thread_joins_the_chain() {
+    let (executor, _) = direct_store(current_spawner()).await;
+    let handle = executor.handle();
+    let runtime = tokio::runtime::Handle::current();
+    let result = timeout(
+        Duration::from_secs(10),
+        executor.call_guest(move |mut guest| {
+            Box::pin(async move {
+                guest
+                    .call_native_concurrent(move || {
+                        let callback = handle.clone();
+                        handle
+                            .try_in_submitter_chain(|| {
+                                runtime.block_on(callback.call_guest(|mut guest| {
+                                    Box::pin(async move {
+                                        guest.call_native_concurrent(|| Ok(42u32)).await
+                                    })
+                                }))
+                            })?
+                            .ok_or_else(|| wasmtime::Error::msg("not run on this thread"))?
+                    })
+                    .await
+            })
+        }),
+    )
+    .await
+    .expect("the callback must not wait for the root admission")
+    .expect("callback result");
+    assert_eq!(result, 42);
+    executor
+        .shutdown(|_| Box::pin(async { Ok(()) }))
+        .await
+        .expect("shutdown store");
+}

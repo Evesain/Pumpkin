@@ -9,6 +9,7 @@ use std::any::{Any, TypeId};
 use std::cell::RefCell;
 use std::future::Future;
 use std::marker::PhantomData;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -35,6 +36,13 @@ pub trait ConcurrentStoreRunner<T: Send + 'static>: Send + Sync + 'static {
     /// Executes `op` on the store's concurrent `Accessor` and blocks the calling thread until it
     /// completes.
     fn run_with_accessor(&self, op: BoxedAccessorOp<T>) -> wasmtime::Result<Box<dyn Any + Send>>;
+
+    /// Runs `op` on the calling thread with the store data, if the store allows it right now.
+    ///
+    /// Returns `false` without calling `op` otherwise.
+    fn run_on_this_thread(&self, _op: &mut dyn FnMut(&mut T)) -> wasmtime::Result<bool> {
+        Ok(false)
+    }
 }
 
 /// Bit set on concurrent native wire handles passed to a guest as `borrow<T>`.
@@ -172,7 +180,36 @@ impl<T: Send + 'static> ConcurrentBridge<T> {
         })
     }
 
-    /// Executes a synchronous host trait method on the store's `Accessor`.
+    /// Runs `f` on the calling thread if the store allows it, handing `f` back otherwise.
+    ///
+    /// A panic in `f` becomes an error, as it would not unwind into the plugin from the store's
+    /// own thread either.
+    fn run_on_this_thread<R, F: FnOnce(&mut T) -> R>(
+        &self,
+        import_name: &str,
+        f: F,
+    ) -> wasmtime::Result<Result<R, F>> {
+        let mut pending = Some(f);
+        let mut output = None;
+        let ran = catch_unwind(AssertUnwindSafe(|| {
+            self.runner(import_name).run_on_this_thread(&mut |host| {
+                if let Some(f) = pending.take() {
+                    output = Some(f(host));
+                }
+            })
+        }))
+        .map_err(|_| wasmtime::Error::msg(format!("host import `{import_name}` panicked")))??;
+        match (ran, output, pending) {
+            (true, Some(output), _) => Ok(Ok(output)),
+            (false, _, Some(f)) => Ok(Err(f)),
+            _ => Err(wasmtime::Error::msg(format!(
+                "host import `{import_name}` did not run its operation exactly once"
+            ))),
+        }
+    }
+
+    /// Executes a synchronous host trait method, on the calling thread when the store allows it
+    /// and on the store's `Accessor` otherwise.
     #[expect(
         clippy::expect_used,
         reason = "the boxed return type is fixed to `R` by this generic method"
@@ -182,6 +219,10 @@ impl<T: Send + 'static> ConcurrentBridge<T> {
         import_name: &str,
         f: impl FnOnce(&mut T) -> R + Send + 'static,
     ) -> wasmtime::Result<R> {
+        let f = match self.run_on_this_thread(import_name, f)? {
+            Ok(output) => return Ok(output),
+            Err(f) => f,
+        };
         let boxed = self
             .runner(import_name)
             .run_with_accessor(Box::new(move |accessor| {
@@ -400,6 +441,21 @@ pub fn with_concurrent_sync<T: Send + 'static, R: Send + 'static>(
 ) -> wasmtime::Result<R> {
     let bridge = resolve_concurrent_bridge::<T>(None, import_name);
     bridge.run_sync(import_name, f)
+}
+
+/// Runs `f` with the active plugin's store data on the calling thread, for imports that are async
+/// in WIT but only need the data.
+///
+/// Returns `None` if the store does not allow it; dispatch through [`with_concurrent_async`] then.
+pub fn try_with_concurrent_data<T: Send + 'static, R>(
+    import_name: &str,
+    f: impl FnOnce(&mut T) -> R,
+) -> Option<wasmtime::Result<R>> {
+    let bridge = resolve_concurrent_bridge::<T>(None, import_name);
+    bridge
+        .run_on_this_thread(import_name, f)
+        .map(Result::ok)
+        .transpose()
 }
 
 /// Runs an async host trait method for the currently active concurrent plugin.

@@ -589,6 +589,18 @@ pub async fn submitter_scope<T>(
     REENTRY_CONTEXT.scope(scoped, future).await
 }
 
+/// Like [`submitter_scope`], for work the submitting thread runs itself.
+pub fn submitter_sync_scope<T>(
+    context: Option<ReentryContext>,
+    operation: impl FnOnce() -> T,
+) -> T {
+    let scoped = context.map(|context| Scoped {
+        context,
+        import: true,
+    });
+    REENTRY_CONTEXT.sync_scope(scoped, operation)
+}
+
 /// Runs a guest call in `context`.
 pub fn sync_scope<T>(context: ReentryContext, operation: impl FnOnce() -> T) -> T {
     let scoped = Scoped {

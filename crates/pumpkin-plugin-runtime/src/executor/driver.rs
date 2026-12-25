@@ -10,6 +10,7 @@ use futures::{StreamExt, stream::FuturesUnordered};
 use tokio::sync::{mpsc, oneshot};
 use wasmtime::{Store, component::Accessor};
 
+use super::direct::DirectAccess;
 use super::jobs::{AccessorJob, GuestStoreJob, StoreJob};
 use crate::lifecycle::{DriverError, DriverState, Lifecycle};
 
@@ -83,6 +84,10 @@ async fn run_shutdown_with_accessor<T: Send + 'static>(
 // TODO: the `StoreMessage` match exists twice (accepting and draining); move it into one helper
 // and drop the `too_many_lines` allow.
 #[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The driver takes each of its channels and states once"
+)]
 pub(super) async fn run_concurrent_driver<T>(
     mut store: Store<T>,
     mut receiver: mpsc::Receiver<StoreMessage<T>>,
@@ -91,12 +96,17 @@ pub(super) async fn run_concurrent_driver<T>(
     lifecycle: Arc<Lifecycle>,
     ready: oneshot::Sender<()>,
     policy_name: &'static str,
+    direct: Option<Arc<DirectAccess<T>>>,
 ) where
     T: Send + 'static,
 {
     let loop_lifecycle = Arc::clone(&lifecycle);
+    let publish = direct.clone();
     let result = store
         .run_concurrent(async move |accessor| -> wasmtime::Result<()> {
+            if let Some(direct) = &publish {
+                accessor.with(|mut access| direct.publish(access.data_mut()));
+            }
             loop_lifecycle.transition(DriverState::Accepting);
             let _ = ready.send(());
             let mut active_calls = FuturesUnordered::new();
@@ -184,6 +194,9 @@ pub(super) async fn run_concurrent_driver<T>(
             }
         })
         .await;
+    if let Some(direct) = &direct {
+        direct.retract();
+    }
     drop(store);
 
     match result {
@@ -271,6 +284,7 @@ mod tests {
             Arc::clone(&lifecycle),
             ready_sender,
             "test",
+            None,
         ));
 
         timeout(Duration::from_secs(10), async {

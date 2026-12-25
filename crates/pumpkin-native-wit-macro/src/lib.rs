@@ -53,6 +53,7 @@ fn bindgen_impl(input: TokenStream2) -> Result<TokenStream2> {
         store_data: config.store_data,
         default_import: config.default_import,
         imports: config.imports,
+        direct: config.direct,
     };
 
     let mut code = opts
@@ -81,6 +82,7 @@ struct BindgenConfig {
     store_data: String,
     default_import: ImportMode,
     imports: HashMap<String, ImportMode>,
+    direct: HashMap<String, String>,
 }
 
 impl Parse for BindgenConfig {
@@ -93,6 +95,7 @@ impl Parse for BindgenConfig {
         let mut store_data = None::<String>;
         let mut default_import = ImportMode::default();
         let mut imports = HashMap::new();
+        let mut direct = HashMap::new();
 
         while !content.is_empty() {
             let key: Ident = content.parse()?;
@@ -134,6 +137,19 @@ impl Parse for BindgenConfig {
                         }
                     }
                 }
+                "direct" => {
+                    let inner;
+                    braced!(inner in content);
+                    while !inner.is_empty() {
+                        let name: LitStr = inner.parse()?;
+                        inner.parse::<Token![:]>()?;
+                        let function: syn::Path = inner.parse()?;
+                        direct.insert(name.value(), quote_path(&function));
+                        if inner.peek(Token![,]) {
+                            inner.parse::<Token![,]>()?;
+                        }
+                    }
+                }
                 other => {
                     return Err(syn::Error::new(
                         key.span(),
@@ -159,6 +175,7 @@ impl Parse for BindgenConfig {
             })?,
             default_import,
             imports,
+            direct,
         })
     }
 }

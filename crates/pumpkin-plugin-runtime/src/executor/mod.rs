@@ -1,3 +1,4 @@
+mod direct;
 mod driver;
 mod guest_scope;
 mod jobs;
@@ -16,6 +17,7 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use wasmtime::{Store, component::Accessor};
 
 use self::{
+    direct::DirectAccess,
     driver::{ControlMessage, DriverTaskGuard, StoreMessage, run_concurrent_driver},
     guest_scope::GuestCallFailure,
     jobs::{
@@ -24,10 +26,10 @@ use self::{
     },
 };
 use crate::{
-    RuntimeSpawner,
+    RuntimeSpawner, SpawnFuture,
     chain::{
         ReentryContext, ReentryState, RootAdmissionGuard, WriterCallback, driver_scope,
-        import_scope, import_sync_scope,
+        import_scope, import_sync_scope, submitter_sync_scope,
     },
     lifecycle::{DriverError, DriverJoin, DriverState, Lifecycle},
     policy::{LegacySyncReentry, StorePolicy},
@@ -49,6 +51,8 @@ struct StoreShared<T, P> {
     lifecycle: Arc<Lifecycle>,
     reentry: Arc<ReentryState>,
     policy: P,
+    /// Set for Stores that run no Wasm, see [`StoreHandle::try_with_data`].
+    direct: Option<Arc<DirectAccess<T>>>,
 }
 
 /// Cloneable submission and observation capability for one Wasmtime Store.
@@ -153,6 +157,54 @@ where
         receiver.recv().unwrap_or_else(|_| {
             Err(self.terminal_error("Wasm plugin accessor operation did not complete"))
         })
+    }
+
+    /// Runs a synchronous operation on the Store data on the calling thread, without the
+    /// hand-off to the driver task and back. It excludes the driver for as long as it runs, so
+    /// it has the constraints of an operation the driver runs: it must not wait for this Store.
+    ///
+    /// Returns `None`, without running `call`, if this Store does not allow it (see
+    /// [`StoreExecutor::start_with_direct_access`]), its driver is not running, or this thread
+    /// already holds the Store. Use [`Self::run_with_accessor_blocking`] then.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the submitter is at the reentry depth limit.
+    pub fn try_with_data<R>(&self, call: impl FnOnce(&mut T) -> R) -> wasmtime::Result<Option<R>> {
+        let Some(direct) = self.shared.direct.as_ref() else {
+            return Ok(None);
+        };
+        let (context, lease) = self.submitter_chain()?;
+        let _runtime = direct.runtime.enter();
+        let output = submitter_sync_scope(context, || direct.with(call)).ok();
+        drop(lease);
+        Ok(output)
+    }
+
+    /// Runs host work that does not need the Store on the calling thread, in the chain and with
+    /// the admission lease a submitted operation would have. Callbacks from `call` can re-enter
+    /// this Store.
+    ///
+    /// Returns `None`, without running `call`, under the conditions of [`Self::try_with_data`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the submitter is at the reentry depth limit.
+    pub fn try_in_submitter_chain<R>(
+        &self,
+        call: impl FnOnce() -> R,
+    ) -> wasmtime::Result<Option<R>> {
+        let Some(direct) = self.shared.direct.as_ref() else {
+            return Ok(None);
+        };
+        if direct.held_by_this_thread() || matches!(self.state(), DriverState::Failed(_)) {
+            return Ok(None);
+        }
+        let (context, lease) = self.submitter_chain()?;
+        let _runtime = direct.runtime.enter();
+        let output = submitter_sync_scope(context, call);
+        drop(lease);
+        Ok(Some(output))
     }
 
     /// The submitting thread's chain one level deeper, leased while it is live so the job can
@@ -361,9 +413,35 @@ where
     P: StorePolicy,
 {
     pub async fn start(
+        store: Store<T>,
+        policy: P,
+        spawner: Arc<dyn RuntimeSpawner>,
+    ) -> wasmtime::Result<Self> {
+        Self::start_driver(store, policy, spawner, None).await
+    }
+
+    /// Like [`Self::start`], and lets other threads borrow the Store data while the driver is
+    /// idle. Only for a Store that runs no Wasm and whose data is touched by nothing but this
+    /// executor, as with native plugins.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the driver cannot be started.
+    pub async fn start_with_direct_access(
+        store: Store<T>,
+        policy: P,
+        spawner: Arc<dyn RuntimeSpawner>,
+    ) -> wasmtime::Result<Self> {
+        let runtime = tokio::runtime::Handle::try_current().map_err(wasmtime::Error::new)?;
+        let direct = Arc::new(DirectAccess::new(runtime));
+        Self::start_driver(store, policy, spawner, Some(direct)).await
+    }
+
+    async fn start_driver(
         mut store: Store<T>,
         policy: P,
         spawner: Arc<dyn RuntimeSpawner>,
+        direct: Option<Arc<DirectAccess<T>>>,
     ) -> wasmtime::Result<Self> {
         let (sender, receiver) = mpsc::channel(STORE_QUEUE_CAPACITY);
         let (accessor_sender, accessor_receiver) = mpsc::unbounded_channel();
@@ -380,6 +458,7 @@ where
             lifecycle: Arc::clone(&lifecycle),
             reentry: Arc::new(ReentryState::new()),
             policy,
+            direct: direct.clone(),
         });
         let (ready_sender, ready) = oneshot::channel();
         let policy_name = P::NAME;
@@ -392,28 +471,34 @@ where
             "Starting Wasm plugin store driver"
         );
 
-        spawner
-            .spawn(Box::pin(driver_scope(reentry, async move {
-                let mut task_guard = task_guard;
-                run_concurrent_driver(
-                    store,
-                    receiver,
-                    accessor_receiver,
-                    control_receiver,
-                    Arc::clone(&task_guard.lifecycle),
-                    ready_sender,
-                    policy_name,
-                )
-                .await;
-                task_guard.disarm();
-            })))
-            .map_err(|error| {
-                let error = Arc::new(DriverError::new(format!(
-                    "Failed to spawn Wasm plugin store driver: {error}"
-                )));
-                lifecycle.transition(DriverState::Failed(Arc::clone(&error)));
-                wasmtime::Error::msg(error.to_string())
-            })?;
+        let driver_direct = direct.clone();
+        let driver = driver_scope(reentry, async move {
+            let mut task_guard = task_guard;
+            run_concurrent_driver(
+                store,
+                receiver,
+                accessor_receiver,
+                control_receiver,
+                Arc::clone(&task_guard.lifecycle),
+                ready_sender,
+                policy_name,
+                driver_direct,
+            )
+            .await;
+            task_guard.disarm();
+        });
+        let driver: SpawnFuture = match direct {
+            Some(direct) => Box::pin(direct::gated(direct, driver)),
+            None => Box::pin(driver),
+        };
+
+        spawner.spawn(driver).map_err(|error| {
+            let error = Arc::new(DriverError::new(format!(
+                "Failed to spawn Wasm plugin store driver: {error}"
+            )));
+            lifecycle.transition(DriverState::Failed(Arc::clone(&error)));
+            wasmtime::Error::msg(error.to_string())
+        })?;
 
         if ready.await.is_err() {
             let mut join = lifecycle.subscribe();

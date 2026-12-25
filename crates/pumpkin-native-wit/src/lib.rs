@@ -22,7 +22,8 @@ pub use concurrent::{
     ConcurrentImportGuard, ConcurrentStoreRunner, MAX_CONCURRENT_PLUGINS,
     concurrent_handle_is_borrow, concurrent_rep_to_borrow_handle, concurrent_rep_to_handle,
     enter_concurrent_import, enter_concurrent_import_for_plugin, install_concurrent_bridge,
-    tagged_handle_plugin_id, tagged_handle_to_rep, with_concurrent_async, with_concurrent_sync,
+    tagged_handle_plugin_id, tagged_handle_to_rep, try_with_concurrent_data, with_concurrent_async,
+    with_concurrent_sync,
 };
 pub use metadata::{
     detect_native_wit_world_version, has_native_wit_world_symbol, validate_world_metadata,

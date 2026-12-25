@@ -31,6 +31,9 @@ pub struct Opts {
     pub store_data: String,
     pub default_import: ImportMode,
     pub imports: HashMap<String, ImportMode>,
+    /// Host functions tried on the calling thread before an import is dispatched to the store.
+    /// Each takes the import's arguments by reference and returns `None` to dispatch as usual.
+    pub direct: HashMap<String, String>,
 }
 
 impl Opts {
@@ -879,7 +882,7 @@ impl Generator {
 
         let dispatch_expr = if use_with_store {
             let mut all_args = vec![if is_async { "__accessor" } else { "__access" }.to_string()];
-            all_args.extend(arg_names);
+            all_args.extend(arg_names.iter().cloned());
             let await_suffix = if is_async { ".await" } else { "" };
             let call = format!(
                 "<::pumpkin_native_wit::wasmtime::component::HasSelf<{store_data}> \
@@ -904,7 +907,7 @@ impl Generator {
             )
         } else {
             let mut all_args = vec!["__state".to_string()];
-            all_args.extend(arg_names);
+            all_args.extend(arg_names.iter().cloned());
             let call = format!(
                 "<{store_data} as super::{wasmtime_path}::{trait_name}>::{}({})",
                 f.wasmtime_name,
@@ -926,6 +929,8 @@ impl Generator {
             }
         };
 
+        let dispatch_expr = self.try_direct_first(iface_key_str, f, &arg_names, dispatch_expr);
+
         if f.is_drop {
             let _ = writeln!(out, "let _ = {dispatch_expr};");
         } else {
@@ -945,6 +950,28 @@ impl Generator {
             );
         }
         out.push_str("}\n");
+    }
+
+    /// Puts the import's `direct` function, if it has one, in front of its dispatch.
+    fn try_direct_first(
+        &self,
+        iface_key_str: &str,
+        f: &ImportFn,
+        arg_names: &[String],
+        dispatch_expr: String,
+    ) -> String {
+        let key = format!("{iface_key_str}.{}", f.config_name);
+        let Some(function) = self.opts.direct.get(&key) else {
+            return dispatch_expr;
+        };
+        let args: Vec<String> = arg_names.iter().map(|name| format!("&{name}")).collect();
+        format!(
+            "match {function}({}) {{\n\
+             ::core::option::Option::Some(__direct) => __direct,\n\
+             ::core::option::Option::None => {dispatch_expr},\n\
+             }}",
+            args.join(", ")
+        )
     }
 
     #[expect(

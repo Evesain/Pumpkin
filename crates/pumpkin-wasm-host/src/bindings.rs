@@ -17,6 +17,12 @@ macro_rules! define_bindings {
                 world: "plugin",
                 store_data: crate::state::PluginHostState,
                 imports: { $($imports)* },
+                direct: {
+                    "pumpkin:plugin/item-stack@0.2.1.[method]item-stack.get-count": crate::native_direct::item_stack_get_count,
+                    "pumpkin:plugin/item-stack@0.2.1.[method]item-stack.get-max-count": crate::native_direct::item_stack_get_max_count,
+                    "pumpkin:plugin/item-stack@0.2.1.[method]item-stack.get-registry-key": crate::native_direct::item_stack_get_registry_key,
+                    "pumpkin:plugin/player@0.2.1.[method]player.has-permission": crate::native_direct::player_has_permission,
+                },
             });
         }
     };

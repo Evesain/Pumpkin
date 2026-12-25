@@ -221,6 +221,13 @@ impl pumpkin_native_wit::ConcurrentStoreRunner<PluginHostState> for StoreHandleC
         self.0
             .run_with_accessor_blocking(move |accessor| op(accessor))
     }
+
+    fn run_on_this_thread(
+        &self,
+        op: &mut dyn FnMut(&mut PluginHostState),
+    ) -> wasmtime::Result<bool> {
+        Ok(self.0.try_with_data(|state| op(state))?.is_some())
+    }
 }
 
 /// Loads and initializes a native (`cdylib`) WIT plugin into the shared `WasmPlugin` runtime.
@@ -251,7 +258,7 @@ pub async fn init_native_plugin<P: AsRef<Path>>(
         let plugin = Arc::new(plugin);
 
         let store =
-            concurrent_store::start_legacy_store(store, legacy_sync_reentry.clone(), store_spawner)
+            concurrent_store::start_native_store(store, legacy_sync_reentry.clone(), store_spawner)
                 .await
                 .map_err(PluginInitError::InstantiationFailed)?;
 
